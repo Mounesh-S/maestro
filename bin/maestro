@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+CAO_URL = "http://127.0.0.1:9889"
+WORKFLOW_NAME = "maestro_task"
+STAGE_LABELS = [
+    ("developer", "Claude/Sonnet", "Implementing"),
+    ("reviewer", "Claude-2/Sonnet", "Reviewing"),
+    ("fixer", "Codex", "Fixing review findings"),
+]
+
+
+def server_healthy():
+    try:
+        urllib.request.urlopen(f"{CAO_URL}/health", timeout=1.5)
+        return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def ensure_server():
+    if server_healthy():
+        return
+    print("Starting cao-server...", flush=True)
+    subprocess.Popen(
+        ["cao-server"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(30):
+        if server_healthy():
+            return
+        time.sleep(1)
+    print("cao-server did not become healthy in time.", file=sys.stderr)
+    sys.exit(1)
+
+
+def api_get(path):
+    with urllib.request.urlopen(f"{CAO_URL}{path}", timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def submit(task, directory, implementer, reviewer, fixer):
+    cmd = [
+        "cao", "workflow", "run", WORKFLOW_NAME,
+        "--input", f"task={task}",
+        "--input", f"directory={directory}",
+        "--input", f"implementer_profile={implementer}",
+        "--input", f"reviewer_profile={reviewer}",
+        "--input", f"fixer_profile={fixer}",
+        "--detach", "--json",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(result.stderr.strip() or result.stdout.strip(), file=sys.stderr)
+        return None
+    return json.loads(result.stdout)["run_id"]
+
+
+TERMINAL_STEP_STATES = {"completed", "failed", "cancelled"}
+
+
+def follow(run_id):
+    printed = 0
+    while True:
+        run = api_get(f"/workflows/runs/{run_id}")
+        steps = run.get("steps", [])
+        i = printed
+        while i < len(steps) and steps[i]["state"] in TERMINAL_STEP_STATES:
+            step = steps[i]
+            _, label, action = STAGE_LABELS[min(i, len(STAGE_LABELS) - 1)]
+            mark = "OK" if step["state"] == "completed" else "FAILED"
+            print(f"[{label}] {action}... {mark}", flush=True)
+            i += 1
+        printed = i
+        if run["state"] in ("completed", "failed", "cancelled"):
+            return run
+        time.sleep(2)
+
+
+def run_once(task, directory, implementer, reviewer, fixer, status):
+    ensure_server()
+    run_id = submit(task, directory, implementer, reviewer, fixer)
+    if run_id is None:
+        return
+    status["run_id"] = run_id
+    status["task"] = task
+    status["directory"] = directory
+    status["implementer"] = implementer
+    status["reviewer"] = reviewer
+    status["fixer"] = fixer
+    run = follow(run_id)
+    status["state"] = run["state"]
+    if run["state"] == "completed":
+        output = run.get("output") or {}
+        print("Completed.")
+        for path in output.get("artifacts", []):
+            print(f"  {path}")
+    else:
+        print("Failed.")
+        for step in run.get("steps", []):
+            if step.get("error"):
+                print(f"  {step['id']}: {step['error']}")
+
+
+def print_status(status):
+    if not status:
+        print("No run yet.")
+        return
+    print("Current workflow\n")
+    print(f"Claude    default     developer  ({status.get('implementer')})")
+    print(f"Claude    account2    reviewer   ({status.get('reviewer')})")
+    print(f"Codex     default     fixer      ({status.get('fixer')})")
+    print(f"\nStatus: {status.get('state', 'unknown')}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="maestro")
+    parser.add_argument("task", nargs="?")
+    parser.add_argument("--directory", default=str(Path.cwd()))
+    parser.add_argument("--implementer", default="developer")
+    parser.add_argument("--reviewer", default="reviewer_account2")
+    parser.add_argument("--fixer", default="fixer")
+    args = parser.parse_args()
+
+    status = {}
+
+    if args.task:
+        run_once(args.task, args.directory, args.implementer, args.reviewer, args.fixer, status)
+        return
+
+    print("maestro - working in", args.directory)
+    while True:
+        try:
+            line = input("maestro> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not line:
+            continue
+        if line in ("/exit", "/quit"):
+            return
+        if line == "/status":
+            print_status(status)
+            continue
+        if line.startswith("/reviewer "):
+            args.reviewer = line.split(" ", 1)[1].strip()
+            print(f"reviewer profile set to {args.reviewer}")
+            continue
+        if line.startswith("/implementer "):
+            args.implementer = line.split(" ", 1)[1].strip()
+            print(f"implementer profile set to {args.implementer}")
+            continue
+        if line.startswith("/fixer "):
+            args.fixer = line.split(" ", 1)[1].strip()
+            print(f"fixer profile set to {args.fixer}")
+            continue
+        run_once(line, args.directory, args.implementer, args.reviewer, args.fixer, status)
+
+
+if __name__ == "__main__":
+    main()
