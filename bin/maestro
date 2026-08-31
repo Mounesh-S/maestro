@@ -15,6 +15,34 @@ STAGE_LABELS = [
     ("reviewer", "Claude-2/Sonnet", "Reviewing"),
     ("fixer", "Codex", "Fixing review findings"),
 ]
+ACCOUNTS_CONFIG = Path.home() / ".aws" / "cli-agent-orchestrator" / "accounts.json"
+ACCOUNT_PROFILE_FALLBACK = {"reviewer_account2": "reviewer"}
+ACCOUNT_CREDENTIAL_CHECK = {
+    "reviewer_account2": ("claude_code", "account2", ".credentials.json"),
+}
+
+
+def account_is_ready(profile):
+    check = ACCOUNT_CREDENTIAL_CHECK.get(profile)
+    if check is None:
+        return True
+    provider, account, marker = check
+    try:
+        accounts = json.loads(ACCOUNTS_CONFIG.read_text())
+        config_dir = Path(accounts[provider][account]).expanduser()
+    except (FileNotFoundError, json.JSONDecodeError, KeyError):
+        return False
+    return (config_dir / marker).exists()
+
+
+def resolve_profile(profile):
+    if account_is_ready(profile):
+        return profile
+    fallback = ACCOUNT_PROFILE_FALLBACK.get(profile)
+    if fallback is None:
+        return profile
+    print(f"note: {profile}'s account isn't authenticated yet, using {fallback} instead", flush=True)
+    return fallback
 
 
 def server_healthy():
@@ -88,6 +116,9 @@ def follow(run_id):
 
 def run_once(task, directory, implementer, reviewer, fixer, status):
     ensure_server()
+    implementer = resolve_profile(implementer)
+    reviewer = resolve_profile(reviewer)
+    fixer = resolve_profile(fixer)
     run_id = submit(task, directory, implementer, reviewer, fixer)
     if run_id is None:
         return
