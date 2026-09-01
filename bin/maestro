@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -20,6 +23,110 @@ ACCOUNT_PROFILE_FALLBACK = {"reviewer_account2": "reviewer"}
 ACCOUNT_CREDENTIAL_CHECK = {
     "reviewer_account2": ("claude_code", "account2", ".credentials.json"),
 }
+
+PROVIDER_LABELS = {"claude": "Claude/Sonnet", "codex": "Codex", "agy": "AGY/Gemini"}
+CATEGORY_ACTIONS = {
+    "chat": "Answering",
+    "research": "Researching",
+    "architecture": "Designing",
+    "review": "Reviewing",
+}
+
+CLASSIFY_PROMPT = """You are a task router for a coding assistant. Classify the user's request \
+into exactly one JSON object with keys "category" and "provider" and nothing else -- no \
+markdown, no explanation, no code fences.
+
+category must be exactly one of:
+- "chat": a general question or conversation, no repo investigation needed
+- "research": needs investigating logs/configs/code/the web to find out why something happens, \
+but not making code changes
+- "architecture": asks for a design, plan, or approach, not immediate code changes
+- "review": asks to review existing changes/code, not to change anything
+- "implement": asks to write, fix, refactor, or change code in this repository
+
+provider must be exactly one of "claude", "codex", "agy":
+- prefer "agy" for research
+- prefer "codex" for architecture
+- prefer "claude" for implement, review, and chat
+
+Repository: {directory}
+{history}
+User request: {task}
+
+Reply with ONLY the JSON object."""
+
+
+def account_env_for(provider, profile):
+    check = ACCOUNT_CREDENTIAL_CHECK.get(profile)
+    if check is None or not account_is_ready(profile):
+        return {}
+    account_provider, account, _ = check
+    try:
+        accounts = json.loads(ACCOUNTS_CONFIG.read_text())
+        config_dir = accounts[account_provider][account]
+    except (FileNotFoundError, json.JSONDecodeError, KeyError):
+        return {}
+    env_var = {"claude_code": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}.get(account_provider)
+    if env_var is None:
+        return {}
+    return {env_var: str(Path(config_dir).expanduser())}
+
+
+def classify(task, directory, history):
+    history_block = ""
+    if history:
+        lines = "\n".join(f"- {h}" for h in history[-4:])
+        history_block = f"Recent conversation:\n{lines}\n"
+    prompt = CLASSIFY_PROMPT.format(directory=directory, history=history_block, task=task)
+    try:
+        result = subprocess.run(
+            ["claude", "-p", prompt],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        match = re.search(r"\{.*\}", result.stdout, re.DOTALL)
+        parsed = json.loads(match.group(0))
+        category = parsed.get("category")
+        provider = parsed.get("provider")
+        if category in ("chat", "research", "architecture", "review", "implement") and \
+                provider in ("claude", "codex", "agy"):
+            return category, provider
+    except (subprocess.TimeoutExpired, AttributeError, json.JSONDecodeError, OSError):
+        pass
+    return "implement", "claude"
+
+
+def run_direct(provider, prompt, directory, env=None):
+    full_env = {**os.environ, **env} if env else None
+    if provider == "claude":
+        result = subprocess.run(
+            ["claude", "-p", prompt], cwd=directory, capture_output=True, text=True,
+            timeout=180, env=full_env,
+        )
+        return result.stdout.strip()
+    if provider == "codex":
+        with tempfile.NamedTemporaryFile(mode="r", suffix=".txt", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            subprocess.run(
+                ["codex", "exec", "-o", tmp_path, prompt], cwd=directory,
+                capture_output=True, text=True, timeout=180, env=full_env,
+            )
+            return Path(tmp_path).read_text().strip()
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+    if provider == "agy":
+        result = subprocess.run(
+            ["agy", "--output-format", "json", "--print", prompt], cwd=directory,
+            capture_output=True, text=True, timeout=180, env=full_env,
+        )
+        try:
+            return json.loads(result.stdout.strip().splitlines()[-1])["response"].strip()
+        except (json.JSONDecodeError, IndexError, KeyError):
+            return result.stdout.strip()
+    return ""
 
 
 def account_is_ready(profile):
@@ -114,7 +221,7 @@ def follow(run_id):
         time.sleep(2)
 
 
-def run_once(task, directory, implementer, reviewer, fixer, status):
+def run_pipeline(task, directory, implementer, reviewer, fixer, status):
     ensure_server()
     implementer = resolve_profile(implementer)
     reviewer = resolve_profile(reviewer)
@@ -142,15 +249,44 @@ def run_once(task, directory, implementer, reviewer, fixer, status):
                 print(f"  {step['id']}: {step['error']}")
 
 
+REVIEW_PROMPT = (
+    "Run `git diff` yourself in {directory} and review the actual changes -- "
+    "do not ask for a diff, read it directly. Task context: {task}"
+)
+
+
+def dispatch(task, directory, implementer, reviewer, fixer, status, history):
+    category, provider = classify(task, directory, history)
+    status["category"] = category
+    status["provider"] = provider
+
+    if category == "implement":
+        run_pipeline(task, directory, implementer, reviewer, fixer, status)
+        history.append(f"[implement] {task}")
+        return
+
+    label = PROVIDER_LABELS[provider]
+    action = CATEGORY_ACTIONS[category]
+    print(f"[{label}] {action}...", flush=True)
+
+    prompt = REVIEW_PROMPT.format(directory=directory, task=task) if category == "review" else task
+    env = account_env_for(provider, reviewer) if category == "review" else None
+    answer = run_direct(provider, prompt, directory, env=env)
+    print(answer)
+    history.append(f"[{category}] {task} -> {answer[:200]}")
+
+
 def print_status(status):
     if not status:
         print("No run yet.")
         return
-    print("Current workflow\n")
-    print(f"Claude    default     developer  ({status.get('implementer')})")
-    print(f"Claude    account2    reviewer   ({status.get('reviewer')})")
-    print(f"Codex     default     fixer      ({status.get('fixer')})")
-    print(f"\nStatus: {status.get('state', 'unknown')}")
+    print("Current task\n")
+    print(f"Routed to: {status.get('provider', '?')}  ({status.get('category', '?')})")
+    if status.get("category") == "implement":
+        print(f"Claude    default     developer  ({status.get('implementer')})")
+        print(f"Claude    account2    reviewer   ({status.get('reviewer')})")
+        print(f"Codex     default     fixer      ({status.get('fixer')})")
+    print(f"\nStatus: {status.get('state', 'answered')}")
 
 
 def main():
@@ -163,9 +299,10 @@ def main():
     args = parser.parse_args()
 
     status = {}
+    history = []
 
     if args.task:
-        run_once(args.task, args.directory, args.implementer, args.reviewer, args.fixer, status)
+        dispatch(args.task, args.directory, args.implementer, args.reviewer, args.fixer, status, history)
         return
 
     print("maestro - working in", args.directory)
@@ -194,7 +331,7 @@ def main():
             args.fixer = line.split(" ", 1)[1].strip()
             print(f"fixer profile set to {args.fixer}")
             continue
-        run_once(line, args.directory, args.implementer, args.reviewer, args.fixer, status)
+        dispatch(line, args.directory, args.implementer, args.reviewer, args.fixer, status, history)
 
 
 if __name__ == "__main__":
