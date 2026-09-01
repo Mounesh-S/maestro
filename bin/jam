@@ -3,13 +3,57 @@ import argparse
 import json
 import os
 import re
+import readline
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import urllib.error
 from pathlib import Path
+
+HISTORY_FILE = Path.home() / ".jam_history"
+SPINNER_FRAMES = "|/-\\"
+ANSI = {
+    "cyan": "\033[36m", "green": "\033[32m", "red": "\033[31m",
+    "dim": "\033[2m", "reset": "\033[0m", "bold": "\033[1m",
+}
+
+
+def color_enabled():
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def style(text, *codes):
+    if not color_enabled():
+        return text
+    return "".join(ANSI[c] for c in codes) + text + ANSI["reset"]
+
+
+def run_with_spinner(label, fn):
+    result = {}
+
+    def target():
+        result["value"] = fn()
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    start = time.time()
+    frame = 0
+    interactive = sys.stdout.isatty()
+    while thread.is_alive():
+        if interactive:
+            elapsed = int(time.time() - start)
+            spin = style(SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], "cyan")
+            sys.stdout.write(f"\r{spin} {label}... ({elapsed}s)")
+            sys.stdout.flush()
+            frame += 1
+        thread.join(timeout=0.15)
+    if interactive:
+        sys.stdout.write("\r" + " " * (len(label) + 24) + "\r")
+        sys.stdout.flush()
+    return result.get("value")
 
 CAO_URL = "http://127.0.0.1:9889"
 WORKFLOW_NAME = "maestro_task"
@@ -105,13 +149,13 @@ def classify(task, directory, history):
         history_block = f"Recent conversation:\n{lines}\n"
     prompt = CLASSIFY_PROMPT.format(directory=directory, history=history_block, task=task)
     try:
-        result = subprocess.run(
+        result = run_with_spinner("Routing", lambda: subprocess.run(
             ["agy", "--model", "gemini-3.7-flash-low", "--output-format", "json", "--print", prompt],
             cwd=directory,
             capture_output=True,
             text=True,
             timeout=45,
-        )
+        ))
         response = json.loads(result.stdout.strip().splitlines()[-1])["response"]
         match = re.search(r"\{.*\}", response, re.DOTALL)
         parsed = json.loads(match.group(0))
@@ -126,30 +170,30 @@ def classify(task, directory, history):
     return "implement", "claude"
 
 
-def run_direct(provider, prompt, directory, env=None):
+def run_direct(provider, prompt, directory, label, env=None):
     full_env = {**os.environ, **env} if env else None
     if provider == "claude":
-        result = subprocess.run(
+        result = run_with_spinner(label, lambda: subprocess.run(
             ["claude", "-p", prompt], cwd=directory, capture_output=True, text=True,
             timeout=180, env=full_env,
-        )
+        ))
         return result.stdout.strip()
     if provider == "codex":
         with tempfile.NamedTemporaryFile(mode="r", suffix=".txt", delete=False) as tmp:
             tmp_path = tmp.name
         try:
-            subprocess.run(
+            run_with_spinner(label, lambda: subprocess.run(
                 ["codex", "exec", "-o", tmp_path, prompt], cwd=directory,
                 capture_output=True, text=True, timeout=180, env=full_env,
-            )
+            ))
             return Path(tmp_path).read_text().strip()
         finally:
             Path(tmp_path).unlink(missing_ok=True)
     if provider == "agy":
-        result = subprocess.run(
+        result = run_with_spinner(label, lambda: subprocess.run(
             ["agy", "--output-format", "json", "--print", prompt], cwd=directory,
             capture_output=True, text=True, timeout=180, env=full_env,
-        )
+        ))
         try:
             return json.loads(result.stdout.strip().splitlines()[-1])["response"].strip()
         except (json.JSONDecodeError, IndexError, KeyError):
@@ -233,6 +277,9 @@ TERMINAL_STEP_STATES = {"completed", "failed", "cancelled"}
 
 def follow(run_id):
     printed = 0
+    start = time.time()
+    frame = 0
+    interactive = sys.stdout.isatty()
     while True:
         run = api_get(f"/workflows/runs/{run_id}")
         steps = run.get("steps", [])
@@ -240,12 +287,22 @@ def follow(run_id):
         while i < len(steps) and steps[i]["state"] in TERMINAL_STEP_STATES:
             step = steps[i]
             _, label, action = STAGE_LABELS[min(i, len(STAGE_LABELS) - 1)]
-            mark = "OK" if step["state"] == "completed" else "FAILED"
-            print(f"[{label}] {action}... {mark}", flush=True)
+            mark = style("OK", "green") if step["state"] == "completed" else style("FAILED", "red")
+            if interactive:
+                sys.stdout.write("\r" + " " * 60 + "\r")
+            print(f"[{style(label, 'cyan', 'bold')}] {action}... {mark}", flush=True)
             i += 1
+            start = time.time()
         printed = i
         if run["state"] in ("completed", "failed", "cancelled"):
             return run
+        if interactive and i < len(STAGE_LABELS):
+            _, label, action = STAGE_LABELS[i]
+            elapsed = int(time.time() - start)
+            spin = style(SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], "cyan")
+            sys.stdout.write(f"\r{spin} [{label}] {action}... ({elapsed}s)")
+            sys.stdout.flush()
+            frame += 1
         time.sleep(2)
 
 
@@ -293,15 +350,48 @@ def dispatch(task, directory, implementer, reviewer, fixer, status, history):
         history.append(f"[implement] {task}")
         return
 
-    label = PROVIDER_LABELS[provider]
+    provider_label = PROVIDER_LABELS[provider]
     action = CATEGORY_ACTIONS[category]
-    print(f"[{label}] {action}...", flush=True)
 
     prompt = REVIEW_PROMPT.format(directory=directory, task=task) if category == "review" else task
     env = account_env_for(provider, reviewer) if category == "review" else None
-    answer = run_direct(provider, prompt, directory, env=env)
-    print(answer)
+    answer = run_direct(provider, prompt, directory, f"[{provider_label}] {action}", env=env)
+    print(style(f"[{provider_label}]", "cyan", "bold"), answer)
     history.append(f"[{category}] {task} -> {answer[:200]}")
+
+
+HELP_TEXT = """Commands:
+  /help                 show this help
+  /status               show how the last task was routed
+  /clear                clear conversation history for this session
+  /reviewer <profile>   override the review-stage profile
+  /implementer <profile> override the implement-stage profile
+  /fixer <profile>      override the fix-stage profile
+  /exit, /quit          leave jam
+
+Anything else is treated as a task and routed automatically:
+  chat/research/architecture/review -> a direct answer, printed immediately
+  a real code change                -> implement/review/fix pipeline"""
+
+
+def account_status_line(label, credential_path):
+    ok = credential_path.exists()
+    mark = style("connected", "green") if ok else style("not connected", "dim")
+    return f"  {label:<22} {mark}"
+
+
+def print_banner(directory):
+    print(style("jam", "bold", "cyan"), "- working in", directory)
+    print(account_status_line("Claude (default)", Path.home() / ".claude" / ".credentials.json"))
+    print(account_status_line(
+        "Claude (account2)", Path.home() / "maestro" / "accounts" / "claude-2" / ".credentials.json",
+    ))
+    print(account_status_line("Codex (default)", Path.home() / ".codex" / "auth.json"))
+    print(account_status_line(
+        "Codex (account2)", Path.home() / "maestro" / "accounts" / "codex-2" / "auth.json",
+    ))
+    print(account_status_line("AGY (single account)", Path.home() / ".gemini" / "antigravity-cli"))
+    print(style("Type /help for commands.", "dim"))
 
 
 def print_status(status):
@@ -333,19 +423,36 @@ def main():
         dispatch(args.task, args.directory, args.implementer, args.reviewer, args.fixer, status, history)
         return
 
-    print("jam - working in", args.directory)
+    readline.set_history_length(1000)
+    try:
+        readline.read_history_file(HISTORY_FILE)
+    except FileNotFoundError:
+        pass
+
+    print_banner(args.directory)
     while True:
         try:
-            line = input("jam> ").strip()
-        except (EOFError, KeyboardInterrupt):
+            line = input(style("jam> ", "bold")).strip()
+        except EOFError:
             print()
-            return
+            break
+        except KeyboardInterrupt:
+            print()
+            continue
         if not line:
             continue
         if line in ("/exit", "/quit"):
-            return
+            break
+        if line == "/help":
+            print(HELP_TEXT)
+            continue
         if line == "/status":
             print_status(status)
+            continue
+        if line == "/clear":
+            history.clear()
+            status.clear()
+            print("Conversation history cleared.")
             continue
         if line.startswith("/reviewer "):
             args.reviewer = line.split(" ", 1)[1].strip()
@@ -360,6 +467,8 @@ def main():
             print(f"fixer profile set to {args.fixer}")
             continue
         dispatch(line, args.directory, args.implementer, args.reviewer, args.fixer, status, history)
+
+    readline.write_history_file(HISTORY_FILE)
 
 
 if __name__ == "__main__":
