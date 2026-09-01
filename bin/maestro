@@ -72,7 +72,33 @@ def account_env_for(provider, profile):
     return {env_var: str(Path(config_dir).expanduser())}
 
 
+HEURISTIC_PREFIXES = [
+    (("research", "investigate", "look into", "find out why"), "research", "agy"),
+    (("design", "architect", "plan for", "plan a", "propose an approach"), "architecture", "codex"),
+    (("review",), "review", "claude"),
+    (("what is", "what's", "explain", "define", "how does", "how do"), "chat", "claude"),
+]
+IMPLEMENT_SIGNALS = (
+    "fix ", "implement", "refactor", "add ", "remove ", "delete ", "rename ",
+    "update ", "write a test", "write tests", "create a", "change ",
+)
+
+
+def heuristic_classify(task):
+    lowered = task.strip().lower()
+    for prefixes, category, provider in HEURISTIC_PREFIXES:
+        if lowered.startswith(prefixes):
+            return category, provider
+    if any(signal in lowered for signal in IMPLEMENT_SIGNALS):
+        return "implement", "claude"
+    return None
+
+
 def classify(task, directory, history):
+    guess = heuristic_classify(task)
+    if guess is not None:
+        return guess
+
     history_block = ""
     if history:
         lines = "\n".join(f"- {h}" for h in history[-4:])
@@ -80,20 +106,22 @@ def classify(task, directory, history):
     prompt = CLASSIFY_PROMPT.format(directory=directory, history=history_block, task=task)
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt],
+            ["agy", "--model", "gemini-3.7-flash-low", "--output-format", "json", "--print", prompt],
             cwd=directory,
             capture_output=True,
             text=True,
             timeout=45,
         )
-        match = re.search(r"\{.*\}", result.stdout, re.DOTALL)
+        response = json.loads(result.stdout.strip().splitlines()[-1])["response"]
+        match = re.search(r"\{.*\}", response, re.DOTALL)
         parsed = json.loads(match.group(0))
         category = parsed.get("category")
         provider = parsed.get("provider")
         if category in ("chat", "research", "architecture", "review", "implement") and \
                 provider in ("claude", "codex", "agy"):
             return category, provider
-    except (subprocess.TimeoutExpired, AttributeError, json.JSONDecodeError, OSError):
+    except (subprocess.TimeoutExpired, AttributeError, IndexError, KeyError,
+            json.JSONDecodeError, OSError):
         pass
     return "implement", "claude"
 
