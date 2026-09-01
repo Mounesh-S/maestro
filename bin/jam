@@ -138,6 +138,37 @@ def heuristic_classify(task):
     return None
 
 
+CLASSIFIER = {"provider": "agy", "model": "gemini-3.7-flash-low"}
+
+
+def run_classifier(prompt, directory):
+    provider, model = CLASSIFIER["provider"], CLASSIFIER["model"]
+    if provider == "agy":
+        result = run_with_spinner("Routing", lambda: subprocess.run(
+            ["agy", "--model", model, "--output-format", "json", "--print", prompt],
+            cwd=directory, capture_output=True, text=True, timeout=45,
+        ))
+        return json.loads(result.stdout.strip().splitlines()[-1])["response"]
+    if provider == "claude":
+        result = run_with_spinner("Routing", lambda: subprocess.run(
+            ["claude", "-p", prompt, "--model", model],
+            cwd=directory, capture_output=True, text=True, timeout=45,
+        ))
+        return result.stdout
+    if provider == "codex":
+        with tempfile.NamedTemporaryFile(mode="r", suffix=".txt", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            run_with_spinner("Routing", lambda: subprocess.run(
+                ["codex", "exec", "-c", f"model={json.dumps(model)}", "-o", tmp_path, prompt],
+                cwd=directory, capture_output=True, text=True, timeout=45,
+            ))
+            return Path(tmp_path).read_text()
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+    raise ValueError(f"unknown classifier provider: {provider}")
+
+
 def classify(task, directory, history):
     guess = heuristic_classify(task)
     if guess is not None:
@@ -149,14 +180,7 @@ def classify(task, directory, history):
         history_block = f"Recent conversation:\n{lines}\n"
     prompt = CLASSIFY_PROMPT.format(directory=directory, history=history_block, task=task)
     try:
-        result = run_with_spinner("Routing", lambda: subprocess.run(
-            ["agy", "--model", "gemini-3.7-flash-low", "--output-format", "json", "--print", prompt],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        ))
-        response = json.loads(result.stdout.strip().splitlines()[-1])["response"]
+        response = run_classifier(prompt, directory)
         match = re.search(r"\{.*\}", response, re.DOTALL)
         parsed = json.loads(match.group(0))
         category = parsed.get("category")
@@ -165,7 +189,7 @@ def classify(task, directory, history):
                 provider in ("claude", "codex", "agy"):
             return category, provider
     except (subprocess.TimeoutExpired, AttributeError, IndexError, KeyError,
-            json.JSONDecodeError, OSError):
+            json.JSONDecodeError, OSError, ValueError):
         pass
     return "implement", "claude"
 
@@ -334,10 +358,14 @@ def run_pipeline(task, directory, implementer, reviewer, fixer, status):
                 print(f"  {step['id']}: {step['error']}")
 
 
-REVIEW_PROMPT = (
-    "Run `git diff` yourself in {directory} and review the actual changes -- "
-    "do not ask for a diff, read it directly. Task context: {task}"
-)
+CATEGORY_PROMPTS = {
+    "review": (
+        "Run `git diff` yourself in {directory} and review the actual changes -- "
+        "do not ask for a diff, read it directly. Task context: {task}"
+    ),
+    "research": "Investigate this in the repository at {directory}: {task}",
+    "architecture": "The repository is at {directory}. {task}",
+}
 
 
 def dispatch(task, directory, implementer, reviewer, fixer, status, history):
@@ -353,7 +381,8 @@ def dispatch(task, directory, implementer, reviewer, fixer, status, history):
     provider_label = PROVIDER_LABELS[provider]
     action = CATEGORY_ACTIONS[category]
 
-    prompt = REVIEW_PROMPT.format(directory=directory, task=task) if category == "review" else task
+    template = CATEGORY_PROMPTS.get(category, "{task}")
+    prompt = template.format(directory=directory, task=task)
     env = account_env_for(provider, reviewer) if category == "review" else None
     answer = run_direct(provider, prompt, directory, f"[{provider_label}] {action}", env=env)
     print(style(f"[{provider_label}]", "cyan", "bold"), answer)
@@ -361,13 +390,18 @@ def dispatch(task, directory, implementer, reviewer, fixer, status, history):
 
 
 HELP_TEXT = """Commands:
-  /help                 show this help
-  /status               show how the last task was routed
-  /clear                clear conversation history for this session
-  /reviewer <profile>   override the review-stage profile
-  /implementer <profile> override the implement-stage profile
-  /fixer <profile>      override the fix-stage profile
-  /exit, /quit          leave jam
+  /help                    show this help
+  /status                  show how the last task was routed
+  /clear                   clear conversation history for this session
+  /router                  show the current routing-decision model
+  /router <provider> <model>  change the routing-decision model, e.g.
+                           /router agy gemini-3.7-flash-high
+                           /router claude sonnet
+  /logs                    list this project's .ai/*.md run artifacts
+  /reviewer <profile>      override the review-stage profile
+  /implementer <profile>   override the implement-stage profile
+  /fixer <profile>         override the fix-stage profile
+  /exit, /quit             leave jam
 
 Anything else is treated as a task and routed automatically:
   chat/research/architecture/review -> a direct answer, printed immediately
@@ -391,7 +425,25 @@ def print_banner(directory):
         "Codex (account2)", Path.home() / "maestro" / "accounts" / "codex-2" / "auth.json",
     ))
     print(account_status_line("AGY (single account)", Path.home() / ".gemini" / "antigravity-cli"))
+    print(f"  Router model: {style(CLASSIFIER['provider'] + '/' + CLASSIFIER['model'], 'dim')}")
     print(style("Type /help for commands.", "dim"))
+
+
+def print_logs(directory):
+    ai_dir = Path(directory) / ".ai"
+    if not ai_dir.is_dir():
+        print("No .ai/ artifacts in this directory yet.")
+        return
+    files = sorted(ai_dir.glob("*.md"), key=lambda p: p.stat().st_mtime)
+    if not files:
+        print("No .ai/*.md artifacts in this directory yet.")
+        return
+    for f in files:
+        print(style(str(f), "cyan"))
+    print()
+    latest = files[-1]
+    print(style(f"--- {latest.name} ---", "dim"))
+    print(latest.read_text().strip())
 
 
 def print_status(status):
@@ -453,6 +505,24 @@ def main():
             history.clear()
             status.clear()
             print("Conversation history cleared.")
+            continue
+        if line == "/logs":
+            print_logs(args.directory)
+            continue
+        if line == "/router":
+            print(f"Router model: {CLASSIFIER['provider']}/{CLASSIFIER['model']}")
+            continue
+        if line.startswith("/router "):
+            parts = line.split()
+            if len(parts) != 3:
+                print("usage: /router <provider> <model>")
+                continue
+            _, provider, model = parts
+            if provider not in ("claude", "codex", "agy"):
+                print("provider must be one of: claude, codex, agy")
+                continue
+            CLASSIFIER["provider"], CLASSIFIER["model"] = provider, model
+            print(f"Router model set to {provider}/{model}")
             continue
         if line.startswith("/reviewer "):
             args.reviewer = line.split(" ", 1)[1].strip()
