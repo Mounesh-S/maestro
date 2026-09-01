@@ -318,7 +318,7 @@ def print_status(status):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="maestro")
+    parser = argparse.ArgumentParser(prog="jam")
     parser.add_argument("task", nargs="?")
     parser.add_argument("--directory", default=str(Path.cwd()))
     parser.add_argument("--implementer", default="developer")
@@ -333,10 +333,10 @@ def main():
         dispatch(args.task, args.directory, args.implementer, args.reviewer, args.fixer, status, history)
         return
 
-    print("maestro - working in", args.directory)
+    print("jam - working in", args.directory)
     while True:
         try:
-            line = input("maestro> ").strip()
+            line = input("jam> ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
