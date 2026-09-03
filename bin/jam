@@ -142,6 +142,21 @@ def append_shared_context(directory, note):
         f.write(f"\n- {note}\n")
 
 
+def append_shared_history(directory, category, provider, task, answer):
+    path = Path(directory) / SHARED_CONTEXT_DIR / "history.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    entry = {
+        "at": time.time(),
+        "source": "jam",
+        "category": category,
+        "provider": provider,
+        "task": task,
+        "answer_summary": answer[:500],
+    }
+    with path.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
 def account_env_for(provider, profile):
     check = ACCOUNT_CREDENTIAL_CHECK.get(profile)
     if check is None or not account_is_ready(profile):
@@ -393,11 +408,14 @@ def run_pipeline(task, directory, implementer, reviewer, fixer, status):
         print("Completed.")
         for path in output.get("artifacts", []):
             print(f"  {path}")
+        summary = f"pipeline completed (fixed={output.get('fixed')})"
+        append_shared_history(directory, "implement", implementer, task, summary)
     else:
         print("Failed.")
         for step in run.get("steps", []):
             if step.get("error"):
                 print(f"  {step['id']}: {step['error']}")
+        append_shared_history(directory, "implement", implementer, task, "pipeline failed")
 
 
 CATEGORY_PROMPTS = {
@@ -429,6 +447,7 @@ def dispatch(task, directory, implementer, reviewer, fixer, status, history):
     answer = run_direct(provider, prompt, directory, f"[{provider_label}] {action}", env=env)
     print(style(f"[{provider_label}]", "cyan", "bold"), answer)
     history.append(f"[{category}] {task} -> {answer[:200]}")
+    append_shared_history(directory, category, provider, task, answer)
 
 
 HELP_TEXT = """Commands:
