@@ -100,6 +100,47 @@ User request: {task}
 Reply with ONLY the JSON object."""
 
 
+SHARED_CONTEXT_DIR = ".milo"
+SHARED_CONTEXT_FILE = "context.md"
+CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
+
+
+def ensure_shared_context(directory):
+    project = Path(directory)
+    context_dir = project / SHARED_CONTEXT_DIR
+    context_file = context_dir / SHARED_CONTEXT_FILE
+
+    if not context_file.exists():
+        context_dir.mkdir(exist_ok=True)
+        existing = next(
+            (project / name for name in CONVENTION_FILES
+             if (project / name).is_file() and not (project / name).is_symlink()),
+            None,
+        )
+        if existing is not None:
+            context_file.write_text(existing.read_text())
+        else:
+            context_file.write_text(
+                "# Project context (shared across Claude, Codex, and AGY)\n\n"
+                "Notes accumulated here are read automatically by all three CLIs "
+                "via CLAUDE.md/AGENTS.md/GEMINI.md symlinks.\n"
+            )
+
+    for name in CONVENTION_FILES:
+        path = project / name
+        if path.exists() or path.is_symlink():
+            continue
+        path.symlink_to(context_dir.resolve() / SHARED_CONTEXT_FILE)
+
+
+def append_shared_context(directory, note):
+    context_file = Path(directory) / SHARED_CONTEXT_DIR / SHARED_CONTEXT_FILE
+    if not context_file.exists():
+        return
+    with context_file.open("a") as f:
+        f.write(f"\n- {note}\n")
+
+
 def account_env_for(provider, profile):
     check = ACCOUNT_CREDENTIAL_CHECK.get(profile)
     if check is None or not account_is_ready(profile):
@@ -470,6 +511,7 @@ def main():
 
     status = {}
     history = []
+    ensure_shared_context(args.directory)
 
     if args.task:
         dispatch(args.task, args.directory, args.implementer, args.reviewer, args.fixer, status, history)
