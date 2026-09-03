@@ -41,6 +41,12 @@ into a working, minimal, correct change in this repository.
 - No dead code, no commented-out code, no leftover debug prints/logs.
 - Prefer the standard library and dependencies already used in this repo
   over adding new ones.
+- Before implementing a non-trivial piece (an algorithm, a protocol, a well-known
+  pattern), check whether a proven, well-tested reference implementation already
+  exists -- a real web search for an established open-source implementation, if
+  needed -- rather than inventing a weaker version from scratch. Adapt and rewrite
+  it cleanly in this repo's language and conventions; never paste it verbatim, and
+  respect its license.
 - Keep diffs minimal and surgical — don't reformat or refactor code you
   weren't asked to touch.
 - Handle errors only at real boundaries (user input, external calls, I/O);

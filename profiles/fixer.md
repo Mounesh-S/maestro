@@ -32,6 +32,10 @@ Address each one directly in the working tree.
   Never comment what the code already says through naming.
 - No unrequested abstractions or "future-proofing." Fix exactly what was flagged.
 - No dead code, no commented-out code, no leftover debug prints.
+- Before implementing a non-trivial fix, check whether a proven, well-tested
+  reference implementation already exists (a real web search, if needed) rather
+  than inventing a weaker version from scratch. Adapt it cleanly to this repo's
+  conventions; never paste it verbatim, and respect its license.
 - Keep diffs minimal and surgical.
 
 ## Multi-Agent Communication
