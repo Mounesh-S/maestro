@@ -91,7 +91,8 @@ but not making code changes
 provider must be exactly one of "claude", "codex", "agy":
 - prefer "agy" for research
 - prefer "codex" for architecture
-- prefer "claude" for implement, review, and chat
+- prefer "agy" for chat (it's the fast default answerer)
+- prefer "claude" for implement and review
 
 Repository: {directory}
 {history}
@@ -161,7 +162,7 @@ HEURISTIC_PREFIXES = [
     (("research", "investigate", "look into", "find out why"), "research", "agy"),
     (("design", "architect", "plan for", "plan a", "propose an approach"), "architecture", "codex"),
     (("review",), "review", "claude"),
-    (("what is", "what's", "explain", "define", "how does", "how do"), "chat", "claude"),
+    (("what is", "what's", "explain", "define", "how does", "how do"), "chat", "agy"),
 ]
 IMPLEMENT_SIGNALS = (
     "fix ", "implement", "refactor", "add ", "remove ", "delete ", "rename ",
